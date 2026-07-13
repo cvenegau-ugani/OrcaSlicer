@@ -5507,6 +5507,13 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("This option causes the inner seams to be shifted backwards based on their depth, forming a zigzag pattern.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("belt_seam_bottom", coBool);
+    def->label = L("Seam on belt-contact edge");
+    def->category = L("Quality");
+    def->tooltip = L("Belt printers only. Forces the seam of external perimeters onto the edge that contacts the belt (the bottom of the tilted first-layer plane), producing a single straight hidden seam along the printed surface (e.g. the sole of an insole). Has no effect on non-belt printers or when the belt first-layer plane is inactive.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
     
     def = this->add("seam_gap", coFloatOrPercent);
     def->label = L("Seam gap");

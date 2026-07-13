@@ -995,6 +995,7 @@ static std::vector<std::string> s_Preset_print_options{
     "overhang_reverse_internal_only",
     "wall_direction",
     "seam_position",
+    "belt_seam_bottom",
     "staggered_inner_seams",
     "wall_sequence",
     "is_infill_first",

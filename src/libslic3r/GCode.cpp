@@ -5894,11 +5894,55 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     // or, if `start_point` is specified, start the loop at point closest to it
     Point last_pos = start_point ? *start_point : this->last_pos();
     float seam_overhang = std::numeric_limits<float>::lowest();
-    if (!m_config.spiral_mode && description == "perimeter") {
+    // Belt printer: force the external-perimeter seam onto the belt-contact
+    // (bottom) edge so the hidden seam runs as a straight line along the sole
+    // (e.g. insoles). Only active when the option is enabled and a tilted
+    // first-layer plane is present; otherwise fall through to normal placement.
+    bool belt_seam_placed = false;
+    if (m_config.belt_seam_bottom.value && m_first_layer_plane && m_first_layer_plane->is_active() &&
+        !m_config.spiral_mode && description == "perimeter" && loop.role() == erExternalPerimeter) {
         assert(m_layer != nullptr);
-        m_seam_placer.place_seam(m_layer, loop, last_pos, seam_overhang);
-    } else
-        loop.split_at(last_pos, false);
+        const double layer_z = m_layer->print_z;
+        // Horizontal in-plane edge direction (perpendicular to the plane's
+        // horizontal gradient) used as a lexicographic tiebreak so co-distant
+        // points resolve to a consistent straight-line seam.
+        const Vec3d &plane_n = m_first_layer_plane->normal();
+        Vec2d edge_dir(-plane_n.y(), plane_n.x());
+        if (edge_dir.squaredNorm() < EPSILON)
+            edge_dir = Vec2d(1.0, 0.0);
+        else
+            edge_dir.normalize();
+        double best_dist = std::numeric_limits<double>::max();
+        double best_proj = std::numeric_limits<double>::max();
+        Point  best_point;
+        bool   found = false;
+        for (const ExtrusionPath &path : loop.paths) {
+            for (const Point3 &pt : path.polyline.points) {
+                const double x_mm = unscale<double>(pt.x());
+                const double y_mm = unscale<double>(pt.y());
+                const double dist = m_first_layer_plane->distance_from_plane(Vec3d(x_mm, y_mm, layer_z));
+                const double proj = x_mm * edge_dir.x() + y_mm * edge_dir.y();
+                if (!found || dist < best_dist - EPSILON ||
+                    (std::abs(dist - best_dist) <= EPSILON && proj < best_proj)) {
+                    best_dist  = dist;
+                    best_proj  = proj;
+                    best_point = Point(pt.x(), pt.y());
+                    found      = true;
+                }
+            }
+        }
+        if (found) {
+            loop.split_at(best_point, false);
+            belt_seam_placed = true;
+        }
+    }
+    if (!belt_seam_placed) {
+        if (!m_config.spiral_mode && description == "perimeter") {
+            assert(m_layer != nullptr);
+            m_seam_placer.place_seam(m_layer, loop, last_pos, seam_overhang);
+        } else
+            loop.split_at(last_pos, false);
+    }
 
     const auto seam_scarf_type = m_config.seam_slope_type.value;
     bool enable_seam_slope = ((seam_scarf_type == SeamScarfType::External && !is_hole) || seam_scarf_type == SeamScarfType::All) &&
