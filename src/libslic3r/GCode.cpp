@@ -5895,41 +5895,73 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     Point last_pos = start_point ? *start_point : this->last_pos();
     float seam_overhang = std::numeric_limits<float>::lowest();
     // Belt printer: force the external-perimeter seam onto the belt-contact
-    // (bottom) edge so the hidden seam runs as a straight line along the sole
-    // (e.g. insoles). Only active when the option is enabled and a tilted
-    // first-layer plane is present; otherwise fall through to normal placement.
+    // (bottom) edge, pinned to the center of the belt in X, so the hidden seam
+    // runs as a single straight line along the sole (e.g. insoles). Only active
+    // when the option is enabled and a tilted belt first-layer plane is present;
+    // otherwise fall through to normal seam placement.
+    //
+    // Note: a loop's role() reports only its FIRST path's role, so on a tilted
+    // belt an outer wall whose leading segment is an overhang would be missed by
+    // an `== erExternalPerimeter` test — scan for any external-perimeter segment.
     bool belt_seam_placed = false;
+    const bool loop_is_outer_wall = [&loop]() {
+        for (const ExtrusionPath &p : loop.paths)
+            if (p.role() == erExternalPerimeter)
+                return true;
+        return false;
+    }();
     if (m_config.belt_seam_bottom.value && m_first_layer_plane && m_first_layer_plane->is_active() &&
-        !m_config.spiral_mode && description == "perimeter" && loop.role() == erExternalPerimeter) {
+        !m_config.spiral_mode && description == "perimeter" && loop_is_outer_wall) {
         assert(m_layer != nullptr);
         const double layer_z = m_layer->print_z;
-        // Horizontal in-plane edge direction (perpendicular to the plane's
-        // horizontal gradient) used as a lexicographic tiebreak so co-distant
-        // points resolve to a consistent straight-line seam.
-        const Vec3d &plane_n = m_first_layer_plane->normal();
-        Vec2d edge_dir(-plane_n.y(), plane_n.x());
-        if (edge_dir.squaredNorm() < EPSILON)
-            edge_dir = Vec2d(1.0, 0.0);
-        else
-            edge_dir.normalize();
-        double best_dist = std::numeric_limits<double>::max();
-        double best_proj = std::numeric_limits<double>::max();
-        Point  best_point;
+        // Evaluate points in true machine coordinates: convert the object-local
+        // loop point to plate coordinates (point_to_gcode adds m_origin) with the
+        // layer Z, then through BeltGCodeWriter::to_machine_coords — matching what
+        // the writer actually emits. In that frame X is across the belt, Y is the
+        // height above the belt surface, and Z is the belt-advance direction.
+        auto *belt_writer = dynamic_cast<BeltGCodeWriter*>(m_writer.get());
+        const Vec2f xy_off = m_writer->get_xy_offset();
+        auto machine_pt = [&](const Point3 &pt) -> Vec3d {
+            const Vec2d g = this->point_to_gcode(Point(pt.x(), pt.y()));
+            Vec3d p(g.x() - xy_off.x(), g.y() - xy_off.y(), layer_z);
+            return belt_writer ? belt_writer->to_machine_coords(p) : p;
+        };
+        // Anchor the seam to the center of the bed in X.
+        const BoundingBoxf bed_bbox(m_config.printable_area.values);
+        const double bed_center_x = 0.5 * (bed_bbox.min.x() + bed_bbox.max.x());
+        // Pass 1: lowest point above the belt (minimum machine Y = belt contact).
+        double min_my = std::numeric_limits<double>::max();
+        for (const ExtrusionPath &path : loop.paths)
+            for (const Point3 &pt : path.polyline.points)
+                min_my = std::min(min_my, machine_pt(pt).y());
+        // Pass 2: restrict to the belt-contact edge (points within a thin height
+        // band of the lowest point — thin enough to exclude the opposite wall on
+        // slim sections), then find the two whose machine X brackets the bed
+        // center and interpolate so the seam lands exactly on center. If the
+        // contact edge doesn't span the center, fall back to its nearest point.
+        const double belt_edge_band_mm = 0.25;
+        double lo_x = -std::numeric_limits<double>::max(); Point lo_pt; bool have_lo = false;
+        double hi_x =  std::numeric_limits<double>::max(); Point hi_pt; bool have_hi = false;
+        double best_dx = std::numeric_limits<double>::max();
+        Point  near_pt;
         bool   found = false;
-        for (const ExtrusionPath &path : loop.paths) {
+        for (const ExtrusionPath &path : loop.paths)
             for (const Point3 &pt : path.polyline.points) {
-                const double x_mm = unscale<double>(pt.x());
-                const double y_mm = unscale<double>(pt.y());
-                const double dist = m_first_layer_plane->distance_from_plane(Vec3d(x_mm, y_mm, layer_z));
-                const double proj = x_mm * edge_dir.x() + y_mm * edge_dir.y();
-                if (!found || dist < best_dist - EPSILON ||
-                    (std::abs(dist - best_dist) <= EPSILON && proj < best_proj)) {
-                    best_dist  = dist;
-                    best_proj  = proj;
-                    best_point = Point(pt.x(), pt.y());
-                    found      = true;
+                const Vec3d mp = machine_pt(pt);
+                if (mp.y() <= min_my + belt_edge_band_mm) {
+                    const double mx = mp.x();
+                    const Point  sp(pt.x(), pt.y());
+                    const double dx = std::abs(mx - bed_center_x);
+                    if (!found || dx < best_dx) { best_dx = dx; near_pt = sp; found = true; }
+                    if (mx <= bed_center_x && mx > lo_x) { lo_x = mx; lo_pt = sp; have_lo = true; }
+                    if (mx >= bed_center_x && mx < hi_x) { hi_x = mx; hi_pt = sp; have_hi = true; }
                 }
             }
+        Point best_point = near_pt;
+        if (have_lo && have_hi && hi_x > lo_x) {
+            const double t = (bed_center_x - lo_x) / (hi_x - lo_x);
+            best_point = Point(coord_t(lo_pt.x() + t * (hi_pt.x() - lo_pt.x())),
+                               coord_t(lo_pt.y() + t * (hi_pt.y() - lo_pt.y())));
         }
         if (found) {
             loop.split_at(best_point, false);
